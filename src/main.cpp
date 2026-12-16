@@ -3,6 +3,7 @@
 #include "Globals.hpp"
 #include "Log.hpp"
 #include "Shrink.hpp"
+#include "Slide.hpp"
 
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
@@ -20,17 +21,21 @@ static SP<Config::Values::CBoolValue> g_pEnabled;
 static SP<Config::Values::CBoolValue> g_pAnimateWorkspaceChange;
 static SP<Config::Values::CBoolValue> g_pAnimateFloating;
 static SP<Config::Values::CStringValue> g_pFocusAnimation;
+static SP<Config::Values::CStringValue> g_pMouseFocusAnimation;
 
-static void flashWindow(PHLWINDOW pWindow) {
-  const std::string NAME = g_pFocusAnimation->value();
 
-  const auto it = g_mAnimations.find(NAME);
+static void flashWindow(PHLWINDOW pWindow, bool mouse = false) {
+  std::string name = mouse ? g_pMouseFocusAnimation->value() : "";
+  if (name.empty())
+    name = g_pFocusAnimation->value();
+
+  const auto it = g_mAnimations.find(name);
   if (it == g_mAnimations.end()) {
-    hyprfocus_log(Log::WARN, "Unknown focus_animation: {}", NAME);
+    hyprfocus_log(Log::WARN, "Unknown focus animation: {}", name);
     return;
   }
 
-  hyprfocus_log(Log::DEBUG, "Animating window with: {}", NAME);
+  hyprfocus_log(Log::DEBUG, "Animating window with: {}", name);
   it->second->onWindowFocus(pWindow, PHANDLE);
 }
 
@@ -54,7 +59,8 @@ static int luaAnimateFocused(lua_State *) {
   return 0;
 }
 
-static void onActiveWindowChange(PHLWINDOW pWindow, Desktop::eFocusReason) {
+static void onActiveWindowChange(PHLWINDOW pWindow,
+                                 Desktop::eFocusReason reason) {
   if (!pWindow || pWindow == g_pPreviouslyFocusedWindow)
     return;
 
@@ -71,7 +77,7 @@ static void onActiveWindowChange(PHLWINDOW pWindow, Desktop::eFocusReason) {
   if (!SAMEWORKSPACE && !g_pAnimateWorkspaceChange->value())
     return;
 
-  flashWindow(pWindow);
+  flashWindow(pWindow, Compat::isMouseReason(reason));
 }
 
 static SP<Config::Values::CBoolValue>
@@ -109,11 +115,17 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
   g_pAnimateFloating = registerBool("plugin:hyprfocus:animate_floating",
                                     "animate floating windows", true);
   g_pFocusAnimation = makeShared<Config::Values::CStringValue>(
-      "plugin:hyprfocus:focus_animation", "flash, shrink or none", "flash");
+      "plugin:hyprfocus:focus_animation", "flash, shrink, slide or none",
+      "flash");
   HyprlandAPI::addConfigValueV2(PHANDLE, g_pFocusAnimation);
+  g_pMouseFocusAnimation = makeShared<Config::Values::CStringValue>(
+      "plugin:hyprfocus:mouse_focus_animation",
+      "animation for mouse focus, empty for the same as focus_animation", "");
+  HyprlandAPI::addConfigValueV2(PHANDLE, g_pMouseFocusAnimation);
 
   g_mAnimations["flash"] = std::make_unique<CFlash>();
   g_mAnimations["shrink"] = std::make_unique<CShrink>();
+  g_mAnimations["slide"] = std::make_unique<CSlide>();
   g_mAnimations["none"] = std::make_unique<IFocusAnimation>();
 
   for (auto &[name, pAnimation] : g_mAnimations)
@@ -130,11 +142,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
   g_activeWindowListener =
       Event::bus()->m_events.window.active.listen(onActiveWindowChange);
 
-  return {"hyprfocus", "animate windows on focus", "Vortex", "2.1.0"};
+  return {"hyprfocus", "animate windows on focus", "Vortex", "2.2.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
   g_activeWindowListener.reset();
+
+  // Puts windows that are still sliding up back where they belong.
+  g_mAnimations.erase("slide");
 
   // Our code and configs are about to go away, detach them from all windows.
   for (const auto &w : Desktop::windowState()->windows()) {
@@ -149,6 +164,14 @@ APICALL EXPORT void PLUGIN_EXIT() {
     auto &size = w->sizeAnimation();
     if (size && size->getStyle().starts_with(HYPRFOCUS_STYLE_PREFIX))
       Compat::restoreMoveConfig(w);
+
+    // The slide's config is gone already, so its windows have no style left.
+    auto &position = w->positionAnimation();
+    if (position && (!position->getConfig() ||
+                     position->getStyle().starts_with(HYPRFOCUS_STYLE_PREFIX))) {
+      position->setCallbackOnEnd(nullptr);
+      Compat::restoreMoveConfig(w);
+    }
   }
 
   g_mAnimations.clear();

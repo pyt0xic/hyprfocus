@@ -43,6 +43,7 @@ if hl.plugin.hyprfocus then
         animate_floating = false,
         animate_workspacechange = false,
         focus_animation = "flash",
+        mouse_focus_animation = "none",
         flash = {
           flash_opacity = 0.7,
           in_bezier = "bezIn",
@@ -56,6 +57,13 @@ if hl.plugin.hyprfocus then
           in_speed = 1.5,
           out_bezier = "easeInOutBack",
           out_speed = 3,
+        },
+        slide = {
+          slide_height = 8,
+          in_bezier = "bezOut",
+          in_speed = 1.5,
+          out_bezier = "bezOut",
+          out_speed = 4,
         },
       },
     },
@@ -104,7 +112,9 @@ plugin {
 
 `enabled` (yes/no) -> enable or disable the plugin
 
-`focus_animation` (flash/shrink/none) -> animation for keyboard-driven focus
+`focus_animation` (flash/shrink/slide/none) -> animation for focus changes
+
+`mouse_focus_animation` (flash/shrink/slide/none) -> animation when the mouse changes focus. Empty, the default, uses `focus_animation`
 
 `animate_workspacechange` (yes/no) -> Whether to trigger the focus animation when changing workspaces
 
@@ -141,6 +151,10 @@ plugin {
 ### shrink
 
 `shrink_percentage` (float) -> the amount a window has shrunk during the animation's apex
+
+### slide
+
+`slide_height` (float) -> how many pixels the window moves up before settling back down
 
 ### dispatching
 

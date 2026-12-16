@@ -17,8 +17,19 @@
 #endif
 
 #include <hyprland/src/config/shared/animation/AnimationTree.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
 
 namespace Compat {
+
+inline bool isMouseReason(Desktop::eFocusReason reason) {
+#if HYPRFOCUS_HL_057
+  // Flags. CLICK_DOWN and CLICK_UP both include CLICK.
+  return reason & (Desktop::FOCUS_REASON_CLICK | Desktop::FOCUS_REASON_FFM);
+#else
+  return reason == Desktop::FOCUS_REASON_CLICK ||
+         reason == Desktop::FOCUS_REASON_FFM;
+#endif
+}
 
 inline bool isFloating(const PHLWINDOW &pWindow) {
 #if HYPRFOCUS_HL_057
