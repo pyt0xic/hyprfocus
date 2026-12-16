@@ -1,88 +1,65 @@
 #include "Shrink.hpp"
-
+#include "Compat.hpp"
 #include "Log.hpp"
-#include <hyprland/src/Compositor.hpp>
+
 #include <hyprland/src/animation/AnimationManager.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
-#include <hyprland/src/plugins/PluginAPI.hpp>
 
 void CShrink::init(HANDLE pHandle, std::string animationName) {
-  IFocusAnimation::init(pHandle, "shrink");
+  IFocusAnimation::init(pHandle, animationName);
   m_pShrinkPercentage =
       registerFloat(pHandle, configPrefix() + "shrink_percentage", 0.5f);
 }
 
-void CShrink::setup(HANDLE pHandle, std::string animationName) {
-  // No-op: values read at use time via SP<CFloatValue>.
-}
-
 void CShrink::onWindowFocus(PHLWINDOW pWindow, HANDLE pHandle) {
-  if (!pWindow || !m_pShrinkPercentage || !m_sFocusOutAnimConfig)
+  auto &size = pWindow->sizeAnimation();
+  auto &position = pWindow->positionAnimation();
+  if (!size || !position || !Animation::mgr())
     return;
 
-  auto &sizeAnim = pWindow->sizeAnimation();
-  auto &posAnim  = pWindow->positionAnimation();
-  if (!sizeAnim || !posAnim)
-    return;
-
-  // getStyle() safely handles a missing/expired config; never deref getConfig().
-  const std::string currentAnimStyle = sizeAnim->getStyle();
-  hyprfocus_log(LOG, "Current animation style: {}", currentAnimStyle);
-  if ((currentAnimStyle.starts_with("popin") ||
-       currentAnimStyle.starts_with("popout")) &&
-      sizeAnim->isBeingAnimated()) {
-    hyprfocus_log(LOG, "Shrink: Window is already being animated, skipping");
+  if (size->isBeingAnimated() && size->getStyle().starts_with("popin")) {
+    hyprfocus_log(Log::DEBUG, "Shrink: window is still opening, skipping");
     return;
   }
 
   IFocusAnimation::onWindowFocus(pWindow, pHandle);
 
-  sizeAnim->setConfig(m_sFocusOutAnimConfig);
-  posAnim->setConfig(m_sFocusOutAnimConfig);
+  // There is one shrink variable, so a quick focus change takes it away from
+  // the previous window. That window's own animation returns it to full size.
+  if (const auto PREVIOUS = m_pShrinkingWindow.lock();
+      PREVIOUS && PREVIOUS != pWindow)
+    Compat::restoreMoveConfig(PREVIOUS);
+  m_pShrinkingWindow = pWindow;
 
-  if (!Animation::mgr())
-    return;
+  size->setConfig(m_sFocusOutAnimConfig);
+  position->setConfig(m_sFocusOutAnimConfig);
 
   Animation::mgr()->createAnimation(1.0f, m_sShrinkAnimation,
                                     m_sFocusOutAnimConfig, pWindow,
                                     AVARDAMAGE_ENTIRE);
-  if (!m_sShrinkAnimation)
-    return;
+  m_sShrinkAnimation->setValue(m_pShrinkPercentage->value());
 
-  const float shrinkPercentage = m_pShrinkPercentage->value();
-  hyprfocus_log(LOG, "Shrink percentage: {}", shrinkPercentage);
-  m_sShrinkAnimation->setValue(shrinkPercentage);
-
-  // Weak window ref so callbacks do not keep a closed window alive.
   const PHLWINDOWREF windowRef = pWindow;
 
+  // Only the current values move, never the goals, so the client isn't resized.
   m_sShrinkAnimation->setUpdateCallback(
-      [windowRef](CWeakPointer<CBaseAnimatedVariable> pShrinkAnimation) {
-        auto pWindow = windowRef.lock();
-        if (!pWindow || !pShrinkAnimation)
+      [windowRef](CWeakPointer<CBaseAnimatedVariable> pAnimation) {
+        const auto PWINDOW = windowRef.lock();
+        const auto *SCALE =
+            dynamic_cast<CAnimatedVariable<float> *>(pAnimation.get());
+        if (!PWINDOW || !SCALE)
           return;
 
-        auto &sizeAnim = pWindow->sizeAnimation();
-        auto &posAnim  = pWindow->positionAnimation();
-        if (!sizeAnim || !posAnim)
-          return;
+        auto &size = PWINDOW->sizeAnimation();
+        auto &position = PWINDOW->positionAnimation();
+        const auto GOALSIZE = size->goal();
+        const auto NEWSIZE = GOALSIZE * SCALE->value();
 
-        const auto *PANIMATION =
-            dc<CAnimatedVariable<float> *>(pShrinkAnimation.get());
-        if (!PANIMATION)
-          return;
-
-        const auto GOALPOS  = posAnim->goal();
-        const auto GOALSIZE = sizeAnim->goal();
-        const auto NEWSIZE  = GOALSIZE * PANIMATION->value();
-
-        sizeAnim->setValue(NEWSIZE);
-        posAnim->setValue(GOALPOS + GOALSIZE / 2.f - NEWSIZE / 2.f);
+        size->setValue(NEWSIZE);
+        position->setValue(position->goal() + (GOALSIZE - NEWSIZE) / 2.f);
       });
 
-  m_sShrinkAnimation->setCallbackOnEnd(
-      [](CWeakPointer<CBaseAnimatedVariable> pShrinkAnimation) {
-        if (auto *p = pShrinkAnimation.get())
-          p->resetAllCallbacks();
-      });
+  m_sShrinkAnimation->setCallbackOnEnd([windowRef](auto) {
+    if (const auto PWINDOW = windowRef.lock())
+      Compat::restoreMoveConfig(PWINDOW);
+  });
 }

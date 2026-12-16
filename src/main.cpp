@@ -1,149 +1,86 @@
-#include "Log.hpp"
-#include <hyprland/src/devices/IPointer.hpp>
-#include <hyprland/src/helpers/WLClasses.hpp>
-
-#include "Globals.hpp"
-#include <hyprland/src/plugins/PluginAPI.hpp>
-
-#include <hyprland/src/Compositor.hpp>
-#include <hyprland/src/animation/AnimationManager.hpp>
-#include <hyprland/src/config/values/types/IntValue.hpp>
-#include <hyprland/src/config/values/types/StringValue.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
-#include <hyprland/src/event/EventBus.hpp>
-#include <hyprland/src/desktop/DesktopTypes.hpp>
-
+#include "Compat.hpp"
 #include "Flash.hpp"
+#include "Globals.hpp"
+#include "Log.hpp"
 #include "Shrink.hpp"
 
-PHLWINDOW g_pPreviouslyFocusedWindow = nullptr;
-bool g_bMouseWasPressed = false;
-bool g_bWorkspaceChanged = false;
+#include <hyprland/src/config/values/types/BoolValue.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/event/EventBus.hpp>
 
-std::unordered_map<std::string, std::unique_ptr<IFocusAnimation>> g_mAnimations;
+static PHLWINDOWREF g_pPreviouslyFocusedWindow;
+static PHLWORKSPACEREF g_pPreviousWorkspace;
 
-// Keep listeners alive for the plugin lifetime; reset on PLUGIN_EXIT.
+static std::unordered_map<std::string, std::unique_ptr<IFocusAnimation>>
+    g_mAnimations;
+
 static CHyprSignalListener g_activeWindowListener;
-static CHyprSignalListener g_mouseButtonListener;
 
-// V2 plugin config values. Kept as globals so we can read them at any time.
-static SP<Config::Values::CIntValue>    g_pEnabled;
-static SP<Config::Values::CIntValue>    g_pAnimateWorkspaceChange;
-static SP<Config::Values::CIntValue>    g_pAnimateFloating;
+static SP<Config::Values::CBoolValue> g_pEnabled;
+static SP<Config::Values::CBoolValue> g_pAnimateWorkspaceChange;
+static SP<Config::Values::CBoolValue> g_pAnimateFloating;
 static SP<Config::Values::CStringValue> g_pFocusAnimation;
 
-// Lifetime backing for the const char* name fields.
-static std::vector<std::string> g_configNames;
+static void flashWindow(PHLWINDOW pWindow) {
+  const std::string NAME = g_pFocusAnimation->value();
 
-static const char *keepName(const std::string &s) {
-  g_configNames.emplace_back(s);
-  return g_configNames.back().c_str();
-}
-
-static bool OnSameWorkspace(PHLWINDOW pWindow1, PHLWINDOW pWindow2) {
-  if (pWindow1 == pWindow2) {
-    return true;
-  } else if (pWindow1 == nullptr || pWindow2 == nullptr) {
-    return false;
-  } else if (pWindow1->workspaceID() == pWindow2->workspaceID()) {
-    return true;
-  } else {
-    return false;
-  }
-}
-
-void flashWindow(PHLWINDOW pWindow) {
-  if (!g_pFocusAnimation)
+  const auto it = g_mAnimations.find(NAME);
+  if (it == g_mAnimations.end()) {
+    hyprfocus_log(Log::WARN, "Unknown focus_animation: {}", NAME);
     return;
-  const std::string focusAnimation = g_pFocusAnimation->value();
-  hyprfocus_log(LOG, "Flashing window with animation: {}", focusAnimation);
-
-  auto it = g_mAnimations.find(focusAnimation);
-  if (it != g_mAnimations.end()) {
-    hyprfocus_log(LOG, "Calling onWindowFocus for animation {}", focusAnimation);
-    it->second->onWindowFocus(pWindow, PHANDLE);
   }
+
+  hyprfocus_log(Log::DEBUG, "Animating window with: {}", NAME);
+  it->second->onWindowFocus(pWindow, PHANDLE);
 }
 
-SDispatchResult flashCurrentWindow(std::string) {
-  hyprfocus_log(LOG, "Flashing current window");
-  SDispatchResult result = {
-      .passEvent = false,
-      .success = true,
-  };
-  if (!g_pEnabled || !g_pEnabled->value()) {
-    const std::string message = "HyprFocus is disabled";
-    hyprfocus_log(LOG, "HyprFocus is disabled");
-    result.success = false;
-    result.error = message;
-    return result;
-  }
+static SDispatchResult flashCurrentWindow(std::string) {
+  if (!g_pEnabled->value())
+    return {.success = false, .error = "hyprfocus is disabled"};
 
-  if (g_pPreviouslyFocusedWindow == nullptr) {
-    const std::string message = "No previously focused window";
-    hyprfocus_log(LOG, "No previously focused window");
-    result.success = false;
-    result.error = message;
-    return result;
-  }
-  result.passEvent = true;
-  flashWindow(g_pPreviouslyFocusedWindow);
-  return result;
+  const auto PWINDOW = g_pPreviouslyFocusedWindow.lock();
+  if (!PWINDOW || !Desktop::View::validMapped(PWINDOW))
+    return {.success = false, .error = "hyprfocus: no focused window"};
+
+  flashWindow(PWINDOW);
+  return {};
 }
 
-static void onActiveWindowChange(PHLWINDOW PWINDOW, Desktop::eFocusReason reason) {
-  try {
-    hyprfocus_log(LOG, "Active window changed");
-
-    if (!g_pEnabled || !g_pAnimateFloating || !g_pAnimateWorkspaceChange) {
-      hyprfocus_log(ERR, "hyprfocus config values not registered");
-      return;
-    }
-
-    if (!g_pEnabled->value()) {
-      hyprfocus_log(LOG, "HyprFocus is disabled");
-      return;
-    }
-
-    if (PWINDOW == nullptr) {
-      hyprfocus_log(LOG, "Window is null");
-      return;
-    }
-
-    if (PWINDOW == g_pPreviouslyFocusedWindow) {
-      hyprfocus_log(LOG, "Window is the same as the previous one");
-      return;
-    }
-
-    if (PWINDOW->m_isFloating && !g_pAnimateFloating->value()) {
-      hyprfocus_log(LOG, "Floating window, not animating");
-      g_pPreviouslyFocusedWindow = PWINDOW;
-      return;
-    }
-
-    if (!g_pAnimateWorkspaceChange->value() &&
-        !OnSameWorkspace(PWINDOW, g_pPreviouslyFocusedWindow)) {
-      hyprfocus_log(LOG, "Workspace changed, not animating");
-      g_pPreviouslyFocusedWindow = PWINDOW;
-      return;
-    }
-
-    flashWindow(PWINDOW);
-    g_pPreviouslyFocusedWindow = PWINDOW;
-
-  } catch (std::exception &e) {
-    hyprfocus_log(ERR, "Error: {}", e.what());
-  }
+// hl.plugin.hyprfocus.animatefocused()
+static int luaAnimateFocused(lua_State *) {
+  const auto RESULT = flashCurrentWindow("");
+  if (!RESULT.success)
+    hyprfocus_log(Log::WARN, "animatefocused: {}", RESULT.error);
+  return 0;
 }
 
-static void onMouseButton(IPointer::SButtonEvent e, Event::SCallbackInfo& info) {
-  try {
-    hyprfocus_log(LOG, "Mouse button state: {}", (int)e.state);
-    g_bMouseWasPressed = (int)e.state == 1;
+static void onActiveWindowChange(PHLWINDOW pWindow, Desktop::eFocusReason) {
+  if (!pWindow || pWindow == g_pPreviouslyFocusedWindow)
+    return;
 
-  } catch (std::exception &e) {
-    hyprfocus_log(ERR, "Error: {}", e.what());
-  }
+  const bool SAMEWORKSPACE = pWindow->m_workspace == g_pPreviousWorkspace;
+  g_pPreviouslyFocusedWindow = pWindow;
+  g_pPreviousWorkspace = pWindow->m_workspace;
+
+  if (!g_pEnabled->value())
+    return;
+
+  if (Compat::isFloating(pWindow) && !g_pAnimateFloating->value())
+    return;
+
+  if (!SAMEWORKSPACE && !g_pAnimateWorkspaceChange->value())
+    return;
+
+  flashWindow(pWindow);
+}
+
+static SP<Config::Values::CBoolValue>
+registerBool(const char *name, const char *description, bool def) {
+  auto value =
+      makeShared<Config::Values::CBoolValue>(name, description, def);
+  if (!HyprlandAPI::addConfigValueV2(PHANDLE, value))
+    hyprfocus_log(Log::ERR, "Failed to register config value {}", name);
+  return value;
 }
 
 // Do NOT change this function.
@@ -152,63 +89,67 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() { return HYPRLAND_API_VERSION; }
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
   PHANDLE = handle;
 
-  g_pEnabled = makeShared<Config::Values::CIntValue>(
-      keepName("plugin:hyprfocus:enabled"), "Enable hyprfocus",
-      (Config::INTEGER)0);
-  HyprlandAPI::addConfigValueV2(PHANDLE, g_pEnabled);
+  // Class layouts change between Hyprland builds, so running against a build
+  // other than the one we were compiled for would crash the compositor.
+  const std::string SERVERHASH = __hyprland_api_get_hash();
+  const std::string CLIENTHASH = __hyprland_api_get_client_hash();
+  if (SERVERHASH != CLIENTHASH) {
+    HyprlandAPI::addNotification(
+        PHANDLE,
+        "[hyprfocus] Not loaded: it was built for another Hyprland version. "
+        "Rebuild it, then reload.",
+        CHyprColor{1.0, 0.2, 0.2, 1.0}, 10000);
+    throw std::runtime_error("[hyprfocus] Hyprland version mismatch");
+  }
 
-  g_pAnimateWorkspaceChange = makeShared<Config::Values::CIntValue>(
-      keepName("plugin:hyprfocus:animate_workspacechange"),
-      "Animate on workspace change", (Config::INTEGER)1);
-  HyprlandAPI::addConfigValueV2(PHANDLE, g_pAnimateWorkspaceChange);
-
-  g_pAnimateFloating = makeShared<Config::Values::CIntValue>(
-      keepName("plugin:hyprfocus:animate_floating"), "Animate floating windows",
-      (Config::INTEGER)1);
-  HyprlandAPI::addConfigValueV2(PHANDLE, g_pAnimateFloating);
-
+  g_pEnabled = registerBool("plugin:hyprfocus:enabled", "enable hyprfocus", false);
+  g_pAnimateWorkspaceChange =
+      registerBool("plugin:hyprfocus:animate_workspacechange",
+                   "animate when the workspace changes", true);
+  g_pAnimateFloating = registerBool("plugin:hyprfocus:animate_floating",
+                                    "animate floating windows", true);
   g_pFocusAnimation = makeShared<Config::Values::CStringValue>(
-      keepName("plugin:hyprfocus:focus_animation"), "Focus animation name",
-      std::string("flash"));
+      "plugin:hyprfocus:focus_animation", "flash, shrink or none", "flash");
   HyprlandAPI::addConfigValueV2(PHANDLE, g_pFocusAnimation);
-
-  HyprlandAPI::addDispatcherV2(PHANDLE, "animatefocused", &flashCurrentWindow);
 
   g_mAnimations["flash"] = std::make_unique<CFlash>();
   g_mAnimations["shrink"] = std::make_unique<CShrink>();
   g_mAnimations["none"] = std::make_unique<IFocusAnimation>();
 
-  for (auto &[name, pAnimation] : g_mAnimations) {
+  for (auto &[name, pAnimation] : g_mAnimations)
     pAnimation->init(PHANDLE, name);
-    hyprfocus_log(LOG, "Registered animation: {}", name);
-  }
 
-  HyprlandAPI::reloadConfig();
-  if (Animation::mgr())
-    Animation::mgr()->tick();
-  hyprfocus_log(LOG, "Reloaded config");
+#if !HYPRFOCUS_HL_057
+  // Hyprland 0.57 dropped plugin dispatchers along with the hyprlang config.
+  HyprlandAPI::addDispatcherV2(PHANDLE, "animatefocused", &flashCurrentWindow);
+#endif
+  // Does nothing on 0.56 when it runs with a hyprlang config.
+  HyprlandAPI::addLuaFunction(PHANDLE, "hyprfocus", "animatefocused",
+                              &luaAnimateFocused);
 
-  // Register callbacks using new Event Bus API.
   g_activeWindowListener =
       Event::bus()->m_events.window.active.listen(onActiveWindowChange);
-  hyprfocus_log(LOG, "Registered active window change callback");
 
-  g_mouseButtonListener =
-      Event::bus()->m_events.input.mouse.button.listen(onMouseButton);
-  hyprfocus_log(LOG, "Registered mouse button callback");
-
-  HyprlandAPI::reloadConfig();
-
-  return {"hyprfocus", "animate windows on focus", "Vortex", "2.0"};
+  return {"hyprfocus", "animate windows on focus", "Vortex", "2.1.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
   g_activeWindowListener.reset();
-  g_mouseButtonListener.reset();
+
+  // Our code and configs are about to go away, detach them from all windows.
+  for (const auto &w : Desktop::windowState()->windows()) {
+    auto &alpha = Compat::activeAlpha(w);
+    if (alpha && alpha->getStyle().starts_with(HYPRFOCUS_STYLE_PREFIX)) {
+      alpha->resetAllCallbacks();
+      Compat::restoreOpacityConfig(w);
+      if (Desktop::View::validMapped(w))
+        Compat::refreshOpacity(w);
+    }
+
+    auto &size = w->sizeAnimation();
+    if (size && size->getStyle().starts_with(HYPRFOCUS_STYLE_PREFIX))
+      Compat::restoreMoveConfig(w);
+  }
+
   g_mAnimations.clear();
-  g_pPreviouslyFocusedWindow.reset();
-  g_pEnabled.reset();
-  g_pAnimateWorkspaceChange.reset();
-  g_pAnimateFloating.reset();
-  g_pFocusAnimation.reset();
 }
