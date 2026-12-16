@@ -1,46 +1,37 @@
 #include "Flash.hpp"
+#include "Compat.hpp"
 #include "Globals.hpp"
-
-#include <hyprland/src/Compositor.hpp>
-#include <hyprland/src/desktop/Window.hpp>
-#include <hyprland/src/managers/animation/AnimationManager.hpp>
-#include <hyprland/src/plugins/PluginAPI.hpp>
 
 void CFlash::init(HANDLE pHandle, std::string animationName) {
   IFocusAnimation::init(pHandle, animationName);
-  addConfigValue(pHandle, "flash_opacity", Hyprlang::FLOAT{0.5f});
-}
-
-void CFlash::setup(HANDLE pHandle, std::string animationName) {
-  // IFocusAnimation::setup(pHandle, animationName);
-  // static const auto *flash_opacity =
-  //     (Hyprlang::FLOAT *const *)(getConfigValue(pHandle, "flash_opacity")
-  //                                    ->getDataStaticPtr());
-  // g_fFlashOpacity = **flash_opacity;
-  // hyprfocus_log(LOG, "Flash opacity: {}", g_fFlashOpacity);
-  // static const auto *active_opacity =
-  //     (Hyprlang::FLOAT *const *)(HyprlandAPI::getConfigValue(
-  //                                    pHandle, "decoration:active_opacity")
-  //                                    ->getDataStaticPtr());
-  // g_fActiveOpacity = **active_opacity;
-  // hyprfocus_log(LOG, "Active opacity: {}", g_fActiveOpacity);
+  m_pFlashOpacity =
+      registerFloat(pHandle, configPrefix() + "flash_opacity", 0.5f);
 }
 
 void CFlash::onWindowFocus(PHLWINDOW pWindow, HANDLE pHandle) {
-  hyprfocus_log(LOG, "Flash onWindowFocus start");
   IFocusAnimation::onWindowFocus(pWindow, pHandle);
 
-  static const auto *flash_opacity =
-      (Hyprlang::FLOAT *const *)(getConfigValue(pHandle, "flash_opacity")
-                                     ->getDataStaticPtr());
-  *pWindow->m_alpha = **flash_opacity;
-  pWindow->m_alpha->setConfig(m_sFocusInAnimConfig);
-  pWindow->m_alpha->setCallbackOnEnd([this, pWindow, pHandle](CWeakPointer<CBaseAnimatedVariable> pAnim) {
-    static const auto *active_opacity =
-        (Hyprlang::FLOAT *const *)(HyprlandAPI::getConfigValue(
-                                       pHandle, "decoration:active_opacity")
-                                       ->getDataStaticPtr());
-    *pWindow->m_alpha = **active_opacity;
-    pWindow->m_alpha->setConfig(m_sFocusOutAnimConfig);
+  auto &alpha = Compat::activeAlpha(pWindow);
+  if (!alpha)
+    return;
+
+  // The config has to be set before the goal, so the fade uses our curve.
+  alpha->setConfig(m_sFocusInAnimConfig);
+  *alpha = m_pFlashOpacity->value();
+
+  alpha->setCallbackOnEnd([windowRef = PHLWINDOWREF{pWindow},
+                           outConfig = m_sFocusOutAnimConfig](auto) {
+    const auto PWINDOW = windowRef.lock();
+    if (!PWINDOW || !Desktop::View::validMapped(PWINDOW))
+      return;
+
+    auto &alpha = Compat::activeAlpha(PWINDOW);
+    alpha->setConfig(outConfig);
+    Compat::refreshOpacity(PWINDOW);
+
+    alpha->setCallbackOnEnd([windowRef](auto) {
+      if (const auto PWINDOW = windowRef.lock())
+        Compat::restoreOpacityConfig(PWINDOW);
+    });
   });
 }

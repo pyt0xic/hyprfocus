@@ -24,7 +24,54 @@ hyprpm enable hyprfocus
 
 ## getting started
 
-to start using hyprfocus, add this to your hyprland config:
+Supports Hyprland 0.56 and 0.57.
+
+Hyprland 0.57 only reads Lua configs, so add this to your `hyprland.lua`.
+The plugin is loaded after the first pass over the config, so its settings are
+guarded by `if hl.plugin.hyprfocus`:
+
+```lua
+if hl.plugin.hyprfocus then
+  hl.curve("bezIn", { type = "bezier", points = { { 0.5, 0.0 }, { 1.0, 0.5 } } })
+  hl.curve("bezOut", { type = "bezier", points = { { 0.0, 0.5 }, { 0.5, 1.0 } } })
+  hl.curve("easeInOutBack", { type = "bezier", points = { { 0.68, -0.6 }, { 0.32, 1.6 } } })
+
+  hl.config({
+    plugin = {
+      hyprfocus = {
+        enabled = true,
+        animate_floating = false,
+        animate_workspacechange = false,
+        focus_animation = "flash",
+        mouse_focus_animation = "none",
+        flash = {
+          flash_opacity = 0.7,
+          in_bezier = "bezIn",
+          in_speed = 0.5,
+          out_bezier = "bezOut",
+          out_speed = 3,
+        },
+        shrink = {
+          shrink_percentage = 0.99,
+          in_bezier = "easeInOutBack",
+          in_speed = 1.5,
+          out_bezier = "easeInOutBack",
+          out_speed = 3,
+        },
+        slide = {
+          slide_height = 8,
+          in_bezier = "bezOut",
+          in_speed = 1.5,
+          out_bezier = "bezOut",
+          out_speed = 4,
+        },
+      },
+    },
+  })
+end
+```
+
+With a hyprlang config on Hyprland 0.56:
 
 ```
 plugin {
@@ -65,7 +112,9 @@ plugin {
 
 `enabled` (yes/no) -> enable or disable the plugin
 
-`focus_animation` (flash/shrink/none) -> animation for keyboard-driven focus
+`focus_animation` (flash/shrink/slide/none) -> animation for focus changes
+
+`mouse_focus_animation` (flash/shrink/slide/none) -> animation when the mouse changes focus. Empty, the default, uses `focus_animation`
 
 `animate_workspacechange` (yes/no) -> Whether to trigger the focus animation when changing workspaces
 
@@ -103,9 +152,20 @@ plugin {
 
 `shrink_percentage` (float) -> the amount a window has shrunk during the animation's apex
 
+### slide
+
+`slide_height` (float) -> how many pixels the window moves up before settling back down
+
 ### dispatching
 
-hyprfocus can also flash the currently focused window through the `animatefocused` dispatcher:
+hyprfocus can also animate the currently focused window on demand, through
+`hl.plugin.hyprfocus.animatefocused()`:
+
+```lua
+hl.bind("SUPER + space", function() hl.plugin.hyprfocus.animatefocused() end)
+```
+
+With a hyprlang config on Hyprland 0.56, use the `animatefocused` dispatcher:
 
 ```
 bind = $mod, space, animatefocused
